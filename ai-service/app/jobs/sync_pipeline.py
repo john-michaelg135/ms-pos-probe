@@ -30,7 +30,8 @@ WATERMARK_KEY = "pos_probe:last_sync_timestamp"
 # Bump when the synced row format changes; a new version re-syncs everything once.
 # v2: Philippine-time dates, only real sales (paid, part-paid or completed).
 # v3: real Senior/PWD discount amounts; refunds valued at the price actually paid.
-SYNC_VERSION = "3"
+# v4: one full re-sync to pick up sales history loaded with its original (older) dates.
+SYNC_VERSION = "4"
 SYNC_VERSION_KEY = "pos_probe:sync_version"
 
 # A sale, as the POS counts one (same rule as the demand forecast and api-pos DashboardService).
@@ -273,13 +274,20 @@ async def run_sync_pipeline() -> dict:
     watermark = _get_watermark()
     new_watermark = datetime.now(timezone.utc).isoformat()
 
-    # Row format changed since the last sync: re-sync everything once (rows are upserted).
+    # Re-sync everything (rows are upserted) when the row format changed since the last sync, or
+    # when DuckDB is empty: it lives on Render's ephemeral disk, so every deploy or restart starts
+    # it empty while the Redis watermark survives, and older sales would otherwise never return.
     resync = False
     try:
         if get_redis().get(SYNC_VERSION_KEY) != SYNC_VERSION:
             watermark, resync = "2000-01-01T00:00:00+00:00", True
     except Exception as e:
         logger.warning("sync_version_check_failed", error=str(e))
+    try:
+        if not resync and get_duckdb().execute("SELECT COUNT(*) FROM sales_transactions").fetchone()[0] == 0:
+            watermark, resync = "2000-01-01T00:00:00+00:00", True
+    except Exception as e:
+        logger.warning("duckdb_empty_check_failed", error=str(e))
 
     logger.info("sync_pipeline_started", watermark=watermark)
 

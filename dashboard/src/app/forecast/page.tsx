@@ -15,7 +15,7 @@ import {
 } from "@/components/ui/select";
 import { ToggleGroupPills } from "@/components/shared/ToggleGroupPills";
 import {
-  variationColor, AXIS_TICK, GRID_STROKE, tooltipContentStyle, tooltipLabelStyle, formatAvgUnits, AVG_UNITS_AXIS_LABEL,
+  variationColor, AXIS_TICK, GRID_STROKE, tooltipContentStyle, tooltipLabelStyle, formatAvgUnits, expectedUnits, AVG_UNITS_AXIS_LABEL,
 } from "@/lib/chart-theme";
 import { PageLocationBadge, useLockedLocation } from "@/components/shared/PageLocationBadge";
 
@@ -70,7 +70,7 @@ export default function ForecastPage() {
       const label = productFilter === "all"
         ? `${item.product_name} ${item.variation_name}`
         : item.variation_name;
-      grouped[item.date][label] = item.predicted_quantity;
+      grouped[item.date][label] = expectedUnits(item);
     });
     return Object.entries(grouped).map(([date, vals]) => ({ date, ...vals }));
   }, [filteredData, productFilter]);
@@ -171,7 +171,7 @@ export default function ForecastPage() {
                 <AreaChart data={chartData} margin={{ top: 5, right: 30, left: 10, bottom: 5 }}>
                   <CartesianGrid strokeDasharray="3 3" stroke={GRID_STROKE} />
                   <XAxis dataKey="date" tick={AXIS_TICK} tickFormatter={formatDateShort} />
-                  <YAxis tick={AXIS_TICK} allowDecimals={false} tickFormatter={(v) => formatAvgUnits(Number(v))} label={AVG_UNITS_AXIS_LABEL} />
+                  <YAxis tick={AXIS_TICK} tickFormatter={(v) => formatAvgUnits(Number(v))} label={AVG_UNITS_AXIS_LABEL} />
                   <Tooltip
                     contentStyle={{ ...tooltipContentStyle, maxHeight: 350, overflow: "auto" }}
                     labelStyle={{ ...tooltipLabelStyle, fontWeight: 600 }}

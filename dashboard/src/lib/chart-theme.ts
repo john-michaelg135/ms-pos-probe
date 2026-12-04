@@ -21,10 +21,20 @@ export const AXIS_TICK = {
   fill: "var(--color-muted-foreground)",
 } as const;
 
-/** Forecast units as whole jars (the forecast is rounded to the nearest unit). */
+/**
+ * Average units per day. Slow sellers average under one unit a day (0.4 = about one sale every
+ * 2–3 days), so values under 10 keep one decimal instead of rounding down to 0.
+ */
 export function formatAvgUnits(value: number): string {
   if (!Number.isFinite(value) || value <= 0) return "0";
-  return String(Math.round(value));
+  if (value >= 10) return String(Math.round(value));
+  const rounded = Math.round(value * 10) / 10;
+  return rounded > 0 ? String(rounded) : "<0.1";
+}
+
+/** The unrounded expected units the API sends for charts (older responses only have the rounded value). */
+export function expectedUnits(item: { expected_quantity?: number; predicted_quantity: number }): number {
+  return item.expected_quantity ?? item.predicted_quantity;
 }
 
 /** Y-axis title for forecast charts. */

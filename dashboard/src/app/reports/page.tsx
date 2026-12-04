@@ -19,7 +19,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ToggleGroupPills } from "@/components/shared/ToggleGroupPills";
 import {
-  variationColor, AXIS_TICK, GRID_STROKE, tooltipContentStyle, tooltipLabelStyle,
+  variationColor, AXIS_TICK, GRID_STROKE, tooltipContentStyle, tooltipLabelStyle, formatAvgUnits, expectedUnits,
 } from "@/lib/chart-theme";
 import { PageLocationBadge, useLockedLocation } from "@/components/shared/PageLocationBadge";
 import { PrintSignDialog } from "@/components/shared/PrintSignDialog";
@@ -147,7 +147,7 @@ export default function ReportsPage() {
     forecast.data.forEach((item) => {
       if (!grouped[item.date]) grouped[item.date] = {};
       const label = `${item.product_name} ${item.variation_name}`;
-      grouped[item.date][label] = item.predicted_quantity;
+      grouped[item.date][label] = expectedUnits(item);
     });
     return Object.entries(grouped).map(([date, vals]) => ({ date, ...vals }));
   }, [forecast.data]);
@@ -234,8 +234,13 @@ export default function ReportsPage() {
                   <AreaChart data={forecastChartData} margin={{ top: 5, right: 30, left: 0, bottom: 5 }}>
                     <CartesianGrid strokeDasharray="3 3" stroke={GRID_STROKE} />
                     <XAxis dataKey="date" tick={AXIS_TICK} tickFormatter={formatDateShort} />
-                    <YAxis tick={AXIS_TICK} />
-                    <Tooltip contentStyle={tooltipContentStyle} labelStyle={tooltipLabelStyle} labelFormatter={(l) => formatDate(String(l))} />
+                    <YAxis tick={AXIS_TICK} tickFormatter={(v) => formatAvgUnits(Number(v))} />
+                    <Tooltip
+                      contentStyle={tooltipContentStyle}
+                      labelStyle={tooltipLabelStyle}
+                      labelFormatter={(l) => formatDate(String(l))}
+                      formatter={(v, name) => [`${formatAvgUnits(Number(v))} units`, String(name)]}
+                    />
                     {forecastVariations.map((name) => (
                       <Area key={name} type="monotone" dataKey={name} stroke={variationColor(name)} fill={variationColor(name)} fillOpacity={0.05} strokeWidth={2} dot={false} />
                     ))}
@@ -503,12 +508,13 @@ function ReportPrintBody({
     for (const item of forecast ?? []) {
       const name = `${item.product_name} ${item.variation_name}`;
       const row = byVariation.get(name) ?? { units: 0, low: 0, high: 0, days: 0, peakDate: item.date, peakUnits: -Infinity };
-      row.units += item.predicted_quantity;
+      const expected = expectedUnits(item);
+      row.units += expected;
       row.low += item.lower_bound;
       row.high += item.upper_bound;
       row.days += 1;
-      if (item.predicted_quantity > row.peakUnits) {
-        row.peakUnits = item.predicted_quantity;
+      if (expected > row.peakUnits) {
+        row.peakUnits = expected;
         row.peakDate = item.date;
       }
       byVariation.set(name, row);
