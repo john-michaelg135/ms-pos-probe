@@ -76,6 +76,17 @@ async def train_forecast_job() -> None:
 
 async def train_anomaly_model_job() -> None:
     await _scheduled_training("train_iforest.py", 300)
+    await _rescan_history()
+
+
+async def _rescan_history() -> None:
+    """Re-check past orders with the newly trained models; the sync runs the anomaly scan."""
+    from app.services.anomaly_engine import request_history_scan
+    request_history_scan()
+    try:
+        await run_sync_pipeline()
+    except Exception as e:
+        logger.warning("history_rescan_failed", error=str(e))
 
 
 def is_training() -> bool:
@@ -98,6 +109,8 @@ async def _train_models() -> None:
         async with _training_lock:
             training_results["forecast"] = await _run_script("train_forecast.py", 600)
             training_results["anomaly"] = await _run_script("train_iforest.py", 300)
+        # Apply the new models to past orders too, so retraining visibly updates the alerts.
+        await _rescan_history()
         if "failed" in training_results.values():
             training_status = "failed"
         elif training_results["anomaly"] == "insufficient_data":

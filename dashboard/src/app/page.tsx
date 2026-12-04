@@ -21,7 +21,7 @@ import {
   DialogHeader, DialogTitle, DialogTrigger,
 } from "@/components/ui/dialog";
 import {
-  CHART_COLORS, AXIS_TICK, GRID_STROKE, tooltipContentStyle, tooltipLabelStyle, formatAvgUnits, AVG_UNITS_AXIS_LABEL,
+  CHART_COLORS, AXIS_TICK, GRID_STROKE, tooltipContentStyle, tooltipLabelStyle, formatAvgUnits, expectedUnits, AVG_UNITS_AXIS_LABEL,
 } from "@/lib/chart-theme";
 import { formatDate, formatDateShort } from "@/lib/format-date";
 import { getVariationSortIndex } from "@/lib/variation-order";
@@ -85,7 +85,7 @@ function OwnerDashboard() {
     const byDate = new Map<string, { date: string; [HALAYA]: number; [JAM]: number }>();
     for (const item of forecast.data ?? []) {
       const row = byDate.get(item.date) ?? { date: item.date, [HALAYA]: 0, [JAM]: 0 };
-      if (item.product_name === HALAYA || item.product_name === JAM) row[item.product_name] += item.predicted_quantity;
+      if (item.product_name === HALAYA || item.product_name === JAM) row[item.product_name] += expectedUnits(item);
       byDate.set(item.date, row);
     }
     return [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date)).slice(0, 7);
@@ -162,7 +162,7 @@ function OwnerDashboard() {
                   <BarChart data={outlook} margin={{ top: 5, right: 10, left: 10, bottom: 5 }}>
                     <CartesianGrid strokeDasharray="3 3" stroke={GRID_STROKE} vertical={false} />
                     <XAxis dataKey="date" tick={AXIS_TICK} tickFormatter={formatDateShort} />
-                    <YAxis tick={AXIS_TICK} width={40} allowDecimals={false} tickFormatter={(v) => formatAvgUnits(Number(v))} label={AVG_UNITS_AXIS_LABEL} />
+                    <YAxis tick={AXIS_TICK} width={40} tickFormatter={(v) => formatAvgUnits(Number(v))} label={AVG_UNITS_AXIS_LABEL} />
                     <Tooltip
                       contentStyle={tooltipContentStyle}
                       labelStyle={tooltipLabelStyle}

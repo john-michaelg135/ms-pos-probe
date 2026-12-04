@@ -273,6 +273,7 @@ class Alert:
     location_name: str | None
     context: dict = field(default_factory=dict)
     cashier_name: str | None = None
+    occurred_at: datetime | None = None  # when it happened (UTC); history scans date alerts by this
 
     @property
     def risk(self) -> str:
@@ -674,7 +675,7 @@ _VOIDS_SQL = """
 _CASHIER_SALES_SQL = """
     SELECT o."SubmittedBy"::TEXT AS person_id, o."LocationId" AS location_id, COUNT(*) AS count
     FROM "Orders" o
-    WHERE o."OrderSource" = 'POS' AND o."CreatedAt" >= %(since)s
+    WHERE o."OrderSource" = 'POS' AND o."CreatedAt" >= %(since)s AND o."CreatedAt" < %(until)s
       AND o."SubmittedBy" IS NOT NULL AND o."LocationId" IS NOT NULL
     GROUP BY 1, 2
 """
@@ -687,7 +688,7 @@ _CASHIER_VOIDS_SQL = """
     FROM "OrderStatusHistories" h
     JOIN "Orders" o ON o."OrderId" = h."OrderId"
     LEFT JOIN "Locations" l ON l."LocationId" = o."LocationId"
-    WHERE h."NewStatus" = 'Void Requested' AND h."CreatedAt" >= %(since)s
+    WHERE h."NewStatus" = 'Void Requested' AND h."CreatedAt" >= %(since)s AND h."CreatedAt" < %(until)s
       AND h."ChangedBy" IS NOT NULL AND o."LocationId" IS NOT NULL
     GROUP BY 1, 2
 """
@@ -704,7 +705,7 @@ _CASHIER_REFUNDS_SQL = """
         SELECT i."UnitPrice" FROM "OrderItems" i
         WHERE i."OrderId" = rr."OrderId" AND i."VariationId" = rr."VariationId" LIMIT 1
     ) oi ON TRUE
-    WHERE rr."CreatedAt" >= %(since)s AND o."LocationId" IS NOT NULL
+    WHERE rr."CreatedAt" >= %(since)s AND rr."CreatedAt" < %(until)s AND o."LocationId" IS NOT NULL
     GROUP BY 1, 2
 """
 
@@ -743,8 +744,8 @@ def fetch_recent_voids(cursor, since: datetime) -> pd.DataFrame:
     return _query(cursor, _VOIDS_SQL, {"since": since})
 
 
-def fetch_cashier_activity(cursor, since: datetime) -> dict[str, pd.DataFrame]:
-    params = {"since": since}
+def fetch_cashier_activity(cursor, since: datetime, until: datetime | None = None) -> dict[str, pd.DataFrame]:
+    params = {"since": since, "until": until or "infinity"}
     return {
         "sales": _query(cursor, _CASHIER_SALES_SQL, params),
         "voids": _query(cursor, _CASHIER_VOIDS_SQL, params),
@@ -800,6 +801,9 @@ def save_alerts(conn, alerts: list[Alert], now_utc: datetime) -> list[dict]:
     """Insert alerts that haven't been raised before; returns the saved rows for broadcasting."""
     saved = []
     for alert in alerts:
+        detected = (alert.occurred_at or now_utc).astimezone(timezone.utc)
+        # pandas hands back numpy integers, which DuckDB parameters don't accept.
+        alert.location_id = int(alert.location_id) if _none_if_nan(alert.location_id) is not None else None
         exists = conn.execute("SELECT 1 FROM anomaly_alerts WHERE dedup_key = ? LIMIT 1", [alert.dedup_key]).fetchone()
         if exists:
             continue
@@ -813,7 +817,7 @@ def save_alerts(conn, alerts: list[Alert], now_utc: datetime) -> list[dict]:
             """,
             [
                 alert_id, alert.order_id, round(alert.amount, 2), round(alert.score, 4), alert.risk, alert.reason,
-                alert.cashier_id, alert.cashier_name, alert.location_id, alert.location_name, now_utc.replace(tzinfo=None),
+                alert.cashier_id, alert.cashier_name, alert.location_id, alert.location_name, detected.replace(tzinfo=None),
                 alert.segment, alert.kind, alert.dedup_key, json.dumps(explanation_for(alert)),
             ],
         )
@@ -828,9 +832,151 @@ def save_alerts(conn, alerts: list[Alert], now_utc: datetime) -> list[dict]:
             "cashier_name": alert.cashier_name,
             "location_id": alert.location_id,
             "location_name": alert.location_name,
-            "detected_at": now_utc.isoformat(),
+            "detected_at": detected.isoformat(),
             "status": "New",
         })
+    return saved
+
+
+# ── History scan ──
+#
+# The live scan only looks at orders changed since its last run. Orders whose history is older
+# than that (a fresh DuckDB after a deploy or restart on the ephemeral disk, or sales history
+# loaded with its real dates) would never be checked. The history scan replays the past day by
+# day: each day's orders and refunds are judged against the HISTORY_DAYS before that day, as the
+# live scan would have judged them then, and each alert is dated when its order happened.
+
+HISTORY_SCAN_DAYS = 365
+_history_scan_pending = True   # per process: a restart also means a fresh DuckDB
+
+
+def request_history_scan() -> None:
+    """Re-check the past on the next scan (after retraining, so the new models are applied)."""
+    global _history_scan_pending
+    _history_scan_pending = True
+
+
+def _local_to_utc(value) -> datetime:
+    """A naive Manila time from PostgreSQL ("AT TIME ZONE 'Asia/Manila'") as an aware UTC time."""
+    return pd.Timestamp(value).to_pydatetime().replace(tzinfo=MANILA).astimezone(timezone.utc)
+
+
+# Every void request filed, one row each, for the history scan's per-week cashier rates.
+_VOID_REQUESTS_SQL = """
+    SELECT h."ChangedBy"::TEXT AS person_id, o."LocationId" AS location_id, o."OrderId" AS order_id,
+           o."TotalAmount"::FLOAT AS amount, o."OrderNumber" AS order_number, l."LocationName" AS location_name,
+           (h."CreatedAt" AT TIME ZONE 'Asia/Manila') AS created_local
+    FROM "OrderStatusHistories" h
+    JOIN "Orders" o ON o."OrderId" = h."OrderId"
+    LEFT JOIN "Locations" l ON l."LocationId" = o."LocationId"
+    WHERE h."NewStatus" = 'Void Requested' AND h."CreatedAt" >= %(since)s
+      AND h."ChangedBy" IS NOT NULL AND o."LocationId" IS NOT NULL
+"""
+
+
+def _activity_window(orders: pd.DataFrame, void_requests: pd.DataFrame, refunds: pd.DataFrame,
+                     start: datetime, end: datetime) -> dict[str, pd.DataFrame]:
+    """The same per-cashier counts as fetch_cashier_activity, for orders and requests made in
+    [start, end) (naive Manila times), worked out from rows already loaded."""
+    def in_window(df):
+        if df.empty:
+            return df
+        t = pd.to_datetime(df["created_local"])
+        return df[(t >= start) & (t < end)]
+
+    sales = in_window(orders)
+    if not sales.empty:
+        sales = sales[(sales["order_source"] == "POS") & sales["cashier_id"].notna() & sales["location_id"].notna()]
+    sales = (sales.groupby(["cashier_id", "location_id"]).size().rename("count").reset_index()
+             .rename(columns={"cashier_id": "person_id"})) if not sales.empty         else pd.DataFrame(columns=["person_id", "location_id", "count"])
+
+    def per_person(df):
+        if df.empty:
+            return pd.DataFrame(columns=["person_id", "location_id", "count", "amount", "last_order", "location_name"])
+        return (df.groupby(["person_id", "location_id"])
+                .agg(count=("order_id", "nunique"), amount=("amount", "sum"),
+                     last_order=("order_number", "max"), location_name=("location_name", "max"))
+                .reset_index())
+
+    refunds_in = in_window(refunds)
+    if not refunds_in.empty:
+        refunds_in = refunds_in[refunds_in["location_id"].notna()]
+    return {"sales": sales, "voids": per_person(in_window(void_requests)), "refunds": per_person(refunds_in)}
+
+
+def scan_history(pg_conn, duck_conn, until_utc: datetime, days: int = HISTORY_SCAN_DAYS) -> list[dict]:
+    """Check every order and refund from `days` ago up to `until_utc`. Saved alerts are returned
+    but are history, so callers should not broadcast them as live alerts."""
+    start_local = (until_utc.astimezone(MANILA) - timedelta(days=days)).replace(hour=0, minute=0, second=0, microsecond=0)
+    start_utc = start_local.astimezone(timezone.utc)
+    cursor = pg_conn.cursor()
+    try:
+        orders = prepare_orders(_query(
+            cursor, _ORDERS_SQL.format(where='o."CreatedAt" >= %(since)s AND o."CreatedAt" < %(until)s'),
+            {"since": start_utc - timedelta(days=HISTORY_DAYS), "until": until_utc},
+        ))
+        refunds = _query(cursor, _REFUNDS_SQL.format(where='rr."CreatedAt" >= %(since)s AND rr."CreatedAt" < %(until)s'),
+                         {"since": start_utc, "until": until_utc})
+        voids = _query(cursor, _VOIDS_SQL, {"since": start_utc})
+        rate_since = start_utc - timedelta(days=RATE_WINDOW_DAYS)
+        void_requests = _query(cursor, _VOID_REQUESTS_SQL, {"since": rate_since})
+        rate_refunds = _query(cursor, _REFUNDS_SQL.format(where='rr."CreatedAt" >= %(since)s'), {"since": rate_since})
+    finally:
+        cursor.close()
+    staff_names = fetch_staff_names(pg_conn)
+    models = load_models()
+
+    last_day = until_utc.astimezone(MANILA).date()
+    if not rate_refunds.empty:
+        rate_refunds = rate_refunds.assign(person_id=rate_refunds["requested_by"],
+                                           amount=rate_refunds["refund_amount"].astype(float))
+    if not refunds.empty:
+        refunds = refunds.assign(
+            person_id=refunds["requested_by"],
+            local_date=pd.to_datetime(refunds["created_local"]).dt.date,
+            amount=refunds["refund_amount"].astype(float),
+        )
+    if not voids.empty:
+        voids = voids[voids["local_date"] <= last_day]
+    created = pd.to_datetime(orders["created_local"]) if not orders.empty else pd.Series(dtype="datetime64[ns]")
+    is_sale = ~orders["order_status"].isin(["Cancelled", "Rejected", "Voided"]) if not orders.empty else created.astype(bool)
+
+    alerts: list[Alert] = []
+    day = start_local.date()
+    while day <= last_day:
+        day_start = datetime.combine(day, datetime.min.time())          # naive Manila, like created_local
+        day_end_utc = min(datetime.combine(day + timedelta(days=1), datetime.min.time(), tzinfo=MANILA), until_utc)
+        todays = orders[(created >= day_start) & (created < day_start + timedelta(days=1))] if not orders.empty else orders
+        todays_refunds = refunds[refunds["local_date"] == day] if not refunds.empty else refunds
+        todays_voids = voids[voids["local_date"] == day] if not voids.empty else voids
+        week_end = day.weekday() == 6 or day == last_day   # cashier rates: once per week, as the live scan dedups
+        if not todays.empty or not todays_refunds.empty or not todays_voids.empty or week_end:
+            past = orders[is_sale & (created >= day_start - timedelta(days=HISTORY_DAYS)) & (created < day_start)]                 if not orders.empty else orders
+            baselines = build_baselines(past, day_end_utc.astimezone(MANILA))
+            when = {str(r["order_number"] or r["order_id"]): _local_to_utc(r["created_local"]) for _, r in todays.iterrows()}
+            when.update({str(r["order_number"] or r["order_id"]): _local_to_utc(r["created_local"]) for _, r in todays_refunds.iterrows()})
+            found = (
+                evaluate_orders(todays, baselines, models)
+                + evaluate_discount_share(todays, baselines, day)
+                + evaluate_refunds(todays_refunds, baselines)
+                + evaluate_bursts(todays_refunds, "refund-burst", "refund requests")
+                + evaluate_bursts(todays_voids, "void-burst", "voided sales")
+            )
+            if week_end:
+                window_end = min(day_start + timedelta(days=1), until_utc.astimezone(MANILA).replace(tzinfo=None))
+                found += evaluate_cashier_rates(_activity_window(
+                    orders, void_requests, rate_refunds, window_end - timedelta(days=RATE_WINDOW_DAYS), window_end), day)
+            for alert in found:
+                alert.occurred_at = when.get(alert.order_id, day_end_utc - timedelta(seconds=1))
+                if is_person(alert.cashier_id):
+                    alert.cashier_name = staff_names.get(str(alert.cashier_id))
+            alerts += found
+        day += timedelta(days=1)
+
+    ensure_alert_columns(duck_conn)
+    saved = save_alerts(duck_conn, alerts, until_utc)
+    logger.info("anomaly_history_scan_completed", days=days, orders_checked=len(orders), alerts_found=len(alerts),
+                alerts_saved=len(saved))
     return saved
 
 
@@ -851,6 +997,18 @@ def scan_for_anomalies(pg_conn, duck_conn, redis_client) -> list[dict]:
     now_utc = datetime.now(timezone.utc)
     now_local = now_utc.astimezone(MANILA)
     since = _get_watermark(redis_client, now_utc)
+
+    global _history_scan_pending
+    if _history_scan_pending:
+        # Fresh process (so a fresh DuckDB on the ephemeral disk) or just retrained: check the past
+        # too. Dedup keys stop repeats; these alerts are history, so they are not broadcast.
+        try:
+            scan_history(pg_conn, duck_conn, now_utc)
+            _history_scan_pending = False
+        except Exception as e:
+            pg_conn.rollback()
+            logger.error("anomaly_history_scan_failed", error=str(e))
+
     cursor = pg_conn.cursor()
     try:
         history = fetch_order_history(cursor, now_utc - timedelta(days=HISTORY_DAYS))
